@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Connect this repository's GitHub Actions to the bootstrap roles (gh CLI, repo admin):
+# Connect this repository's GitHub Actions to the roles from cloudformation/bootstrap.yaml (gh CLI, repo admin):
 # environment <ENVIRONMENT> limited to main, repository variables, and a ruleset
 # so main changes only through pull requests with passing tests.
 set -euo pipefail

@@ -1,0 +1,257 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  One-time setup for the Starfall Dodge backend: a permissions boundary and two
+  roles that GitHub Actions assumes through OIDC (deploy: environment only;
+  plan: pull requests only). Everything else is deployed by GitHub Actions.
+  Needs the account's existing GitHub OIDC provider and Terraform state bucket.
+
+Parameters:
+  AppName:
+    Type: String
+    Default: starfall
+    AllowedPattern: "^[a-z][a-z0-9-]{1,30}[a-z0-9]$"
+    Description: Lowercase app name; AppName-Environment must be 36 characters or less.
+  Environment:
+    Type: String
+    Default: lab
+    AllowedPattern: "^[a-z][a-z0-9-]{0,15}$"
+    Description: Also the name of the GitHub environment that may deploy.
+  StateBucketName:
+    Type: String
+    Description: Existing S3 bucket that holds the Terraform state.
+  GitHubSubjectPrefix:
+    Type: String
+    AllowedPattern: "^repo:[^:\\s]+$"
+    Description: >-
+      Subject prefix GitHub puts in its OIDC token for this repository, for example
+      repo:owner@123/devops-agent-demo-app@456 (ids included when the repository
+      uses immutable subject claims) or repo:owner/repo.
+  AlarmPrefix:
+    Type: String
+    Default: symptom-
+    AllowedPattern: "^[A-Za-z0-9_.-]{1,20}$"
+    Description: Alarm name prefix that starts AWS DevOps Agent investigations.
+
+Resources:
+  # Every Lambda role of the app must carry this boundary (the deploy role cannot
+  # create one without it), so code pushed to main cannot mint a stronger role.
+  Boundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${AppName}-${Environment}-boundary"
+      Description: !Sub "Permissions boundary for the ${AppName}-${Environment} Lambda roles"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: Logs
+            Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AppName}-${Environment}-*:*"
+          - Sid: Scores
+            Effect: Allow
+            Action: [dynamodb:PutItem, dynamodb:Query]
+            Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AppName}-${Environment}-*"
+
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AppName}-${Environment}-github-deploy"
+      Description: !Sub "GitHub Actions (environment ${Environment}) deploys ${AppName}-${Environment}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRoleWithWebIdentity
+            Principal:
+              Federated: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub": !Sub "${GitHubSubjectPrefix}:environment:${Environment}"
+      Policies:
+        - PolicyName: !Sub "deploy-${AppName}-${Environment}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: StateBucket
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${StateBucketName}"
+              - Sid: StateObjects
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${StateBucketName}/demo-app/${AppName}-${Environment}.tfstate"
+                  - !Sub "arn:${AWS::Partition}:s3:::${StateBucketName}/demo-app/${AppName}-${Environment}.tfstate.tflock"
+              - Sid: RolesWithBoundary
+                Effect: Allow
+                Action: [iam:CreateRole, iam:PutRolePolicy, iam:PutRolePermissionsBoundary]
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppName}-${Environment}-fn-*"
+                Condition:
+                  StringEquals:
+                    "iam:PermissionsBoundary": !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AppName}-${Environment}-boundary"
+              - Sid: ManageRoles
+                Effect: Allow
+                Action:
+                  - iam:GetRole
+                  - iam:UpdateRole
+                  - iam:DeleteRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:GetRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:ListInstanceProfilesForRole
+                  - iam:ListRoleTags
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppName}-${Environment}-fn-*"
+              - Sid: PassRoles
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppName}-${Environment}-fn-*"
+                Condition:
+                  StringEquals:
+                    "iam:PassedToService": lambda.amazonaws.com
+              - Sid: Lambda
+                Effect: Allow
+                Action: lambda:*
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppName}-${Environment}-*"
+              - Sid: Table
+                Effect: Allow
+                Action: dynamodb:*
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AppName}-${Environment}-*"
+              - Sid: HttpApi
+                Effect: Allow
+                Action: apigateway:*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis"
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*"
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*"
+              - Sid: EventsLogsAlarms
+                Effect: Allow
+                Action: [logs:*, events:*, cloudwatch:*]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AppName}-${Environment}-*"
+                  - !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AppName}-${Environment}-*"
+                  - !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AlarmPrefix}${AppName}-${Environment}-*"
+              - Sid: DescribeOnly
+                Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                  - logs:ListTagsForResource
+                  - cloudwatch:DescribeAlarms
+                  - events:ListRules
+                  - lambda:ListFunctions
+                  - dynamodb:ListTables
+                  - sts:GetCallerIdentity
+                Resource: "*"
+              - Sid: DenyCiRolesAndBoundary
+                Effect: Deny
+                Action: iam:*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppName}-${Environment}-github-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AppName}-${Environment}-boundary"
+              - Sid: DenyBoundaryRemoval
+                Effect: Deny
+                Action: [iam:DeleteRolePermissionsBoundary, iam:CreatePolicyVersion, iam:SetDefaultPolicyVersion]
+                Resource: "*"
+
+  PlanRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AppName}-${Environment}-github-plan"
+      Description: "Pull requests run a read-only terraform plan"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: sts:AssumeRoleWithWebIdentity
+            Principal:
+              Federated: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com"
+            Condition:
+              StringEquals:
+                "token.actions.githubusercontent.com:aud": sts.amazonaws.com
+                "token.actions.githubusercontent.com:sub": !Sub "${GitHubSubjectPrefix}:pull_request"
+      Policies:
+        - PolicyName: terraform-plan
+          PolicyDocument:
+            # Pull-request plans run code from the PR branch, so this role reads only
+            # this app's own resources. Plans use -lock=false: no write access to state.
+            Version: "2012-10-17"
+            Statement:
+              - Sid: StateRead
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${StateBucketName}"
+              - Sid: StateObject
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${StateBucketName}/demo-app/${AppName}-${Environment}.tfstate"
+              - Sid: IamRoles
+                Effect: Allow
+                Action: [iam:GetRole, iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies, iam:ListRoleTags]
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AppName}-${Environment}-fn-*"
+              - Sid: IamBoundary
+                Effect: Allow
+                Action: [iam:GetPolicy, iam:GetPolicyVersion]
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${AppName}-${Environment}-boundary"
+              - Sid: LambdaRead
+                Effect: Allow
+                Action:
+                  - lambda:GetFunction
+                  - lambda:GetFunctionConfiguration
+                  - lambda:GetPolicy
+                  - lambda:ListVersionsByFunction
+                  - lambda:GetFunctionCodeSigningConfig
+                  - lambda:GetFunctionEventInvokeConfig
+                  - lambda:GetFunctionConcurrency
+                  - lambda:ListTags
+                  - lambda:GetRuntimeManagementConfig
+                  - lambda:GetFunctionRecursionConfig
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AppName}-${Environment}-*"
+              - Sid: DynamoDbRead
+                Effect: Allow
+                Action:
+                  - dynamodb:DescribeTable
+                  - dynamodb:DescribeContinuousBackups
+                  - dynamodb:DescribeTimeToLive
+                  - dynamodb:ListTagsOfResource
+                  - dynamodb:DescribeKinesisStreamingDestination
+                  - dynamodb:DescribeTableReplicaAutoScaling
+                Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AppName}-${Environment}-*"
+              - Sid: HttpApiRead
+                Effect: Allow
+                Action: apigateway:GET
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis"
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*"
+                  - !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*"
+              - Sid: EventsRead
+                Effect: Allow
+                Action: [events:DescribeRule, events:ListTargetsByRule, events:ListTagsForResource]
+                Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/${AppName}-${Environment}-*"
+              - Sid: LogsRead
+                Effect: Allow
+                Action: [logs:ListTagsForResource, logs:ListTagsLogGroup]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AppName}-${Environment}-*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AppName}-${Environment}-*:*"
+              - Sid: AlarmsRead
+                Effect: Allow
+                Action: cloudwatch:ListTagsForResource
+                Resource: !Sub "arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AlarmPrefix}${AppName}-${Environment}-*"
+              - Sid: ListOnly
+                Effect: Allow
+                Action: [logs:DescribeLogGroups, cloudwatch:DescribeAlarms, sts:GetCallerIdentity]
+                Resource: "*"
+
+Outputs:
+  DeployRoleArn:
+    Value: !GetAtt DeployRole.Arn
+  PlanRoleArn:
+    Value: !GetAtt PlanRole.Arn
+  BoundaryArn:
+    Value: !Ref Boundary

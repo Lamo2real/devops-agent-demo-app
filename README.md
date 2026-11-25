@@ -28,19 +28,26 @@ pushes to `main`.
 
 ## Setup (once)
 
-Needs: Terraform 1.10+, Python 3.13, Node 20+, AWS CLI, `gh`, admin credentials for the
-account for one step, and the Terraform state bucket of the `devops-agent` template.
+Terraform runs only in GitHub Actions, never on a laptop. One thing has to exist before the
+pipeline can run: the AWS role it assumes. It cannot create itself, so it comes from a
+single CloudFormation template that an administrator creates once in the AWS console:
 
-```bash
-export AWS_ACCOUNT_ID=<account> AWS_REGION=eu-north-1
-export STATE_BUCKET=<bucket from the devops-agent bootstrap>
-export GITHUB_REPOSITORY=<owner>/devops-agent-demo-app
-AWS_PROFILE=<admin profile> scripts/bootstrap.sh   # the one admin step: boundary + GitHub OIDC roles
-scripts/github_setup.sh                            # environment, variables, Pages, branch ruleset
-```
+1. **Create the stack** from `cloudformation/bootstrap.yaml` (CloudFormation > Create stack >
+   Upload a template file). Parameters: `StateBucketName` (the bucket of the `devops-agent`
+   template) and `GitHubSubjectPrefix` (find it with
+   `gh api repos/<owner>/<repo>/actions/oidc/customization/sub --jq .sub_claim_prefix`;
+   without immutable subjects it is `repo:<owner>/<repo>`). Tick the box that allows IAM
+   resources with custom names. The template creates five IAM objects and nothing else.
+2. **Connect GitHub** (needs `gh` with admin on the repository; it only talks to GitHub):
+   ```bash
+   export AWS_ACCOUNT_ID=<account> AWS_REGION=eu-north-1
+   export STATE_BUCKET=<same bucket> GITHUB_REPOSITORY=<owner>/devops-agent-demo-app
+   scripts/github_setup.sh   # environment, variables, Pages, branch ruleset
+   ```
+3. **Merge a pull request.** The first deploy creates the API and publishes the game at
+   `https://<owner>.github.io/devops-agent-demo-app/`.
 
-Then merge a pull request: the first deploy creates the API and publishes the game at
-`https://<owner>.github.io/devops-agent-demo-app/`.
+Needs for local checks: Python 3.13, Node 20+ and Terraform (mock tests only, no AWS access).
 
 ## Security model
 
@@ -48,7 +55,7 @@ Then merge a pull request: the first deploy creates the API and publishes the ga
   `main`. Pull requests use a separate read-only plan role limited to this app's resources.
 - The deploy role can create IAM roles only with the permissions boundary
   `starfall-lab-boundary` (log writes and two DynamoDB actions), and cannot change the CI
-  roles or the boundary.
+  roles or the boundary. The template that creates all of this is covered by security tests.
 - No AWS keys are stored in GitHub; account details live in repository variables.
 - The API is public by design (a game). Input is validated strictly, scores must be
   plausible, API Gateway throttles requests, and the page renders names as text only.
@@ -67,6 +74,6 @@ Then merge a pull request: the first deploy creates the API and publishes the ga
 ## Local development
 
 ```bash
-make test                          # Python, Terraform and game-rule tests
+make test                          # Python, CloudFormation lint, Terraform mock tests and game rules (no AWS needed)
 cd web && python3 -m http.server 8080   # play offline at http://localhost:8080
 ```
